@@ -506,6 +506,32 @@ fn each_connect_has_its_own_verifier_and_state_comes_from_the_host() {
     assert_eq!(query(&u1)["state"], STATE);
 }
 
+/// The host requires the stored bound url field to equal what the user typed, exactly (and, on
+/// `sign_in_again`, the existing value): the type stores `server_url` verbatim; any canonical
+/// form lives elsewhere (the `resource`).
+#[test]
+fn server_url_is_stored_verbatim() {
+    for typed in ["https://MCP.example.com/mcp/", "https://mcp.example.com:443/mcp"] {
+        let fake = Fake::standard();
+        let input = v(&[("server_url", typed)]);
+        let (_, cont) = start(&fake, &input);
+        let (step, _) = finish(&fake, &cont, &callback_input(CODE));
+        let s = stored(step);
+        assert_eq!(get(&s.fields, "server_url"), Some(typed), "{typed}");
+        // And a sign in again keeps the existing value as it is.
+        let (step, _) = command(&fake, "sign_in_again", &[], Some(&s), None);
+        let Step::OpenUrl(o) = step else { panic!("{step:?}") };
+        let (step, _) = command(
+            &fake,
+            "sign_in_again",
+            &callback_input(CODE),
+            Some(&s),
+            Some(&o.continuation),
+        );
+        assert_eq!(get(&stored(step).fields, "server_url"), Some(typed), "{typed}");
+    }
+}
+
 #[test]
 fn the_scopes_field_is_used_and_stored() {
     let fake = Fake::standard();

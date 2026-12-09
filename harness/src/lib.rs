@@ -149,7 +149,8 @@ impl host::Host for HostState {
             Some(net) if n <= 64 => (net.random)(n),
             // Without a net (apply, metadata) the host still has a CSPRNG; a fixed fake here.
             None if n <= 64 => vec![7; n as usize],
-            _ => Vec::new(),
+            // The host traps the call; a test of ours that asks for more should fail loudly.
+            _ => panic!("random-bytes: n over 64 traps the call"),
         }
     }
 
