@@ -100,11 +100,15 @@ pub fn request<'a, H: Host>(
     let json = serde_json::from_slice::<Value>(&r.body).ok();
     // An answer that carries an `error` is that error, whatever its status (some servers answer
     // 200).
-    let error_code = json.as_ref().and_then(|j| j.get("error")).map(|e| {
-        e.as_str()
-            .filter(|c| (1..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-    });
-    if r.status != 200 || error_code.is_some() {
+    // Only a non-empty string `error` counts: some servers send `null` or "" on success.
+    let error_text = json
+        .as_ref()
+        .and_then(|j| j.get("error"))
+        .and_then(Value::as_str)
+        .filter(|e| !e.is_empty());
+    let error_code =
+        error_text.filter(|c| (1..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'));
+    if r.status != 200 || error_text.is_some() {
         if r.status != 200 && transient(r.status) {
             return Err(TokenError::Transient(format!(
                 "the token endpoint answered with status {}",
@@ -113,7 +117,7 @@ pub fn request<'a, H: Host>(
         }
         // Only a known error code is shown: the description is the server's text, which may echo
         // what Lid sent.
-        let code = error_code.flatten().unwrap_or("unknown");
+        let code = error_code.unwrap_or("unknown");
         let msg = format!("the token endpoint refused the request ({code})");
         return Err(match code {
             "invalid_grant" | "invalid_client" | "unauthorized_client" | "invalid_scope" | "unsupported_grant_type" => {
@@ -176,7 +180,63 @@ fn parse_tokens(json: Option<&Value>, now: u64) -> Result<Tokens, TokenError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::net::{Host, HttpResp};
+    use crate::redact::Redactor;
     use serde_json::json;
+
+    struct Canned(u16, String);
+    impl Host for Canned {
+        fn http(&mut self, _: HttpReq) -> Result<HttpResp, String> {
+            Ok(HttpResp {
+                status: self.0,
+                headers: vec![],
+                body: self.1.clone().into_bytes(),
+            })
+        }
+        fn now(&self) -> u64 {
+            1000
+        }
+        fn log(&mut self, _: &str) {}
+        fn random_bytes(&mut self, n: u32) -> Vec<u8> {
+            vec![0; n as usize]
+        }
+    }
+
+    fn answer(status: u16, body: Value) -> Result<Tokens, TokenError> {
+        let mut h = Canned(status, body.to_string());
+        let red = Redactor::default();
+        let mut f = Fetcher::new(&mut h, &red);
+        let auth = Auth {
+            client_id: "c",
+            secret: None,
+            method: ClientAuth::None,
+        };
+        request(&mut f, "https://auth.example.com/token", &auth, vec![], 1000)
+    }
+
+    #[test]
+    fn a_2xx_answer_with_a_null_or_empty_error_is_a_success() {
+        for e in [json!(null), json!("")] {
+            let t = answer(200, json!({"access_token": "a", "token_type": "Bearer", "error": e})).unwrap();
+            assert_eq!(t.access_token, "a");
+        }
+        // A non-empty string error is an error, at any status; an odd one shows as "unknown".
+        for (status, e, grant) in [
+            (200, "invalid_grant", true),
+            (200, "Weird Code!", false),
+            (400, "invalid_request", false),
+        ] {
+            let r = answer(status, json!({"access_token": "a", "token_type": "Bearer", "error": e}));
+            match r {
+                Err(TokenError::Grant(_)) => assert!(grant, "{e}"),
+                Err(TokenError::Refused(m)) => {
+                    assert!(!grant, "{e}");
+                    assert!(!m.contains("Weird"), "{m}");
+                }
+                other => panic!("{e}: {other:?}"),
+            }
+        }
+    }
 
     #[test]
     fn expiry_rules() {
