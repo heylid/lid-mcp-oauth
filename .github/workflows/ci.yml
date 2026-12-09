@@ -1,8 +1,7 @@
 # lid-mcp-oauth's CI: fmt, clippy (host and wasm), the component's build, the tests (the component
-# in the harness), the reproducibility check (two builds, same sha256), and wit/0.2.0/ against
-# lid-credentials' (scripts/check-wit.sh; lid-credentials is private, so that job needs the
-# secret LID_CREDENTIALS_READ_TOKEN, a token that can read it; without it the job says so and is
-# skipped).
+# in the harness), and the reproducibility check (two builds, same sha256). wit/0.2.0/ is compared
+# with lid-credentials' from lid-credentials' CI, which can read this public repository (as for
+# lid-aws); scripts/check-wit.sh is the local check.
 #
 # Runners: GitHub-hosted. This repository is public, so it must not use heylid's self-hosted or
 # runs-on runners (a fork's pull request would run on them).
@@ -66,23 +65,3 @@ jobs:
         run: rustup show active-toolchain || rustup toolchain install
       # No cache: each build starts from nothing.
       - run: scripts/repro.sh
-
-  wit:
-    name: wit/0.2.0 is lid-credentials'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Compare with lid-credentials
-        env:
-          GH_TOKEN: ${{ secrets.LID_CREDENTIALS_READ_TOKEN }}
-          # A pull request compares with lid-credentials' branch of the same name when it has one.
-          GITHUB_HEAD_REF: ${{ github.head_ref }}
-        run: |
-          if [ -z "$GH_TOKEN" ]; then
-            echo "::warning::LID_CREDENTIALS_READ_TOKEN is not set (or this run has no secrets): wit/0.2.0 was not compared with lid-credentials'"
-            exit 0
-          fi
-          scripts/check-wit.sh

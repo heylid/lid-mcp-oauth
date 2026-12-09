@@ -7,5 +7,6 @@ identical. Don't edit it here: change it in lid-credentials and copy it again.
 
 Copied from: heylid/lid-credentials, branch `epic-109-mcp-oauth`, commit `667fea6` (identical to it).
 
-`scripts/check-wit.sh [branch]` compares `0.2.0/` with lid-credentials' (it needs `gh` with read
-access to it); CI does the same when it has a token.
+lid-credentials' CI compares the copies (it can read this public repository);
+`scripts/check-wit.sh [branch]` does the same by hand (it needs `gh` with read access to
+lid-credentials).

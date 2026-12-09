@@ -53,7 +53,8 @@ On the shared laptop, run cargo through `lid-cargo` (`CARGO_CMD=lid-cargo script
   code.
 - **Stored data is a contract:** field names, `state`'s JSON (`v: 1`) and the continuation are
   read by later versions. Changing them needs a version and a reader for the old form.
-- **wit/** changes come from lid-credentials only. **Releases:** as `lid-aws`: the build and tests
+- **wit/** changes come from lid-credentials only; its CI compares `wit/0.2.0/` with its own
+  (`scripts/check-wit.sh` is the local check, using `gh`). **Releases:** as `lid-aws`: the build and tests
   run read-only; only the publish job holds a write token. `vX.Y.Z` tags only on `main`;
   `vX.Y.Z-rc.N` only on an `epic-*` branch (pre-releases for an epic's preview). The crate's
   version is bumped in the same PR. A pin's sha256 comes from a local `scripts/repro.sh

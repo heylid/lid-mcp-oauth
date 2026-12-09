@@ -54,9 +54,9 @@ The type is built for `wasm32-unknown-unknown` and wrapped into a component by `
 (no WASI adapter); its only imports are `lid:credential-type/host` and `/types`.
 
 **CI** (`.github/workflows/ci.yml`, GitHub-hosted runners: this repository is public): fmt,
-clippy, the build, the tests, the reproducibility check, and a comparison of `wit/0.2.0/` with
-lid-credentials' (it needs the secret `LID_CREDENTIALS_READ_TOKEN`, since lid-credentials is
-private).
+clippy, the build, the tests and the reproducibility check. `wit/0.2.0/` is compared with
+lid-credentials' from lid-credentials' CI, which can read this public repository (as for
+`lid-aws`); `scripts/check-wit.sh` is the same check, run by hand.
 
 ## Releases
 
