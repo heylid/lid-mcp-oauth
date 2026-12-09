@@ -1,0 +1,19 @@
+[package]
+name = "lid-mcp-oauth-harness"
+version = "0.0.0"
+description = "Runs the credential type in wasmtime with typehost's linker and limits (tests only)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.100"
+url = "2.5.7"
+wasmtime = { version = "=51.0.1", default-features = false, features = ["anyhow", "cranelift", "component-model", "runtime", "std", "wat"] }
+
+[dev-dependencies]
+lid-mcp-oauth-type = { path = "../credential-types/mcp-oauth" }
+serde_json = "1.0.145"
+regex = "1.12.2"
+sha2 = { version = "0.10.9", default-features = false }

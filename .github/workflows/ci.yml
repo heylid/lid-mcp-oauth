@@ -1,0 +1,67 @@
+# lid-mcp-oauth's CI: fmt, clippy (host and wasm), the component's build, the tests (the component
+# in the harness), and the reproducibility check (two builds, same sha256). wit/0.2.0/ is compared
+# with lid-credentials' from lid-credentials' CI, which can read this public repository (as for
+# lid-aws); scripts/check-wit.sh is the local check.
+#
+# Runners: GitHub-hosted. This repository is public, so it must not use heylid's self-hosted or
+# runs-on runners (a fork's pull request would run on them).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: fmt, clippy, build, tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rust-toolchain.toml pins the toolchain, its components and the wasm target.
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: cargo fmt
+        run: cargo fmt --all --check
+
+      - name: cargo clippy
+        run: |
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --target wasm32-unknown-unknown -p lid-mcp-oauth-type --locked -- -D warnings
+
+      - name: Build the components
+        run: scripts/build.sh
+
+      - name: cargo test
+        run: LID_MCP_OAUTH_WASM="$PWD/dist/mcp-oauth.wasm" cargo test --workspace --locked
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: components
+          path: dist/
+
+  reproducible:
+    name: two builds, same sha256
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      # No cache: each build starts from nothing.
+      - run: scripts/repro.sh

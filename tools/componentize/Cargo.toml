@@ -1,0 +1,12 @@
+[package]
+name = "componentize"
+version = "0.0.0"
+description = "Turns the type's core wasm module into a component (scripts/build.sh)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow = "1.0.100"
+wit-component = "0.264.0"
