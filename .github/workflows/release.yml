@@ -1,0 +1,134 @@
+# A release (contract §4, amendment 2.5): pushing a tag builds every credential type
+# reproducibly (two builds from scratch at different paths, compared) and runs the tests on the
+# built components, in a read-only job; a second job, which runs no build, publishes
+# <type>-<version>.wasm and SHA256SUMS as a GitHub release.
+#
+#   vX.Y.Z        a release: the tagged commit on main. lid-credentials' main pins only these.
+#   vX.Y.Z-rc.N   a release candidate, published as a pre-release: the tagged commit on an
+#                 epic-* branch, so an epic's preview can use the component before it merges.
+#
+# X.Y.Z is the version in each type's Cargo.toml. A pin's sha256 (lid-credentials'
+# credential-types.toml) is taken from a local scripts/repro.sh run on the tagged commit, never
+# from the release notes.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build and test (read-only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      prerelease: ${{ steps.version.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: The tag, its branch and the types' version
+        id: version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          if [[ $version =~ ^([0-9]+\.[0-9]+\.[0-9]+)-rc\.[0-9]+$ ]]; then
+            base=${BASH_REMATCH[1]}
+            prerelease=true
+            on_branch=false
+            for b in $(git for-each-ref --format='%(refname)' 'refs/remotes/origin/epic-*'); do
+              if git merge-base --is-ancestor "$GITHUB_SHA" "$b"; then on_branch=true; fi
+            done
+            if [ "$on_branch" != true ]; then
+              echo "::error::release candidate $TAG is not on an epic-* branch"
+              exit 1
+            fi
+          elif [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            base=$version
+            prerelease=false
+            if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+              echo "::error::tag $TAG is not on main"
+              exit 1
+            fi
+          else
+            echo "::error::tag $TAG is not vX.Y.Z or vX.Y.Z-rc.N"
+            exit 1
+          fi
+          for manifest in credential-types/*/Cargo.toml; do
+            crate_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$manifest" | head -1)
+            if [ "$crate_version" != "$base" ]; then
+              echo "::error file=$manifest::version $crate_version, tag $TAG"
+              exit 1
+            fi
+          done
+          echo "version=$version" >>"$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >>"$GITHUB_OUTPUT"
+
+      - name: Toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+
+      # Two builds from scratch, at different paths: they must give the same bytes.
+      - name: Reproducible build
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          scripts/repro.sh "$VERSION"
+          mkdir -p dist
+          cp target/repro/one/src/dist/* dist/
+          cat dist/SHA256SUMS
+
+      - name: Tests on the built components
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: LID_MCP_OAUTH_WASM="$PWD/dist/mcp-oauth-$VERSION.wasm" cargo test --workspace --locked
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: publish
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release
+          path: dist
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.build.outputs.version }}
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          cd dist
+          sha256sum --check --strict SHA256SUMS
+          ls
+          flags=()
+          if [ "$PRERELEASE" = true ]; then flags+=(--prerelease); fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" ./*.wasm SHA256SUMS \
+            --title "$TAG" \
+            --notes "Credential types built from $GITHUB_SHA. SHA-256:
+
+          \`\`\`
+          $(cat SHA256SUMS)
+          \`\`\`"

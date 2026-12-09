@@ -1,0 +1,9 @@
+format: 1
+name: mcp-oauth
+title: MCP OAuth
+description: >-
+  Signs in to a remote MCP server with OAuth (the MCP authorization specification) and applies
+  the access token to that server's requests. The tokens stay in Lid; they never enter a sandbox.
+credential_types:
+  - name: mcp-oauth
+    path: credential-types/mcp-oauth
