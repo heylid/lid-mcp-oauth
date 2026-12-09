@@ -6,6 +6,13 @@ use crate::urls;
 
 pub const SERVER_URL: &str = "server_url";
 pub const SCOPES: &str = "scopes";
+/// The secrets the type stores (the host requires each stored secret to be a declared field of
+/// kind `secret`). They are never shown in a form: `shown-when` names a value that never occurs.
+pub const SECRET_FIELDS: &[(&str, &str, u32)] = &[
+    ("access_token", "Access token", 16 * 1024),
+    ("refresh_token", "Refresh token", 16 * 1024),
+    ("client_secret", "Client secret", 2048),
+];
 pub const MAX_SCOPES: usize = 512;
 
 /// A scope token is `%x21 / %x23-5B / %x5D-7E` (RFC 6749 §3.3); the field is tokens separated by
@@ -19,8 +26,15 @@ pub fn is_scopes(s: &str) -> bool {
             .all(|t| !t.is_empty() && t.bytes().all(|b| matches!(b, 0x21 | 0x23..=0x5B | 0x5D..=0x7E)))
 }
 
+/// What a `connect` form asks the user: the server and the scopes.
+pub fn form_fields() -> Vec<Field> {
+    let mut f = metadata_fields();
+    f.truncate(2);
+    f
+}
+
 pub fn metadata_fields() -> Vec<Field> {
-    vec![
+    let mut fields = vec![
         Field {
             name: SERVER_URL.into(),
             label: "MCP server URL".into(),
@@ -41,7 +55,21 @@ pub fn metadata_fields() -> Vec<Field> {
             options: vec![],
             shown_when: None,
         },
-    ]
+    ];
+    for (name, label, max) in SECRET_FIELDS {
+        fields.push(Field {
+            name: (*name).into(),
+            label: (*label).into(),
+            kind: FieldKind::Secret,
+            required: false,
+            max_length: *max,
+            pattern: None,
+            options: vec![],
+            // Never shown: no value of `server_url` is the empty list's.
+            shown_when: Some((SERVER_URL.into(), vec![])),
+        });
+    }
+    fields
 }
 
 /// What the user gave: the server's URL (checked as §1.2 checks every URL) and the scopes.

@@ -12,6 +12,7 @@ use serde_json::{Map, Value};
 use url::Url;
 
 use crate::net::{Answer, Fail, Fetcher, Host, HttpReq, MAX_ANSWER, MAX_DOC};
+use crate::quirks;
 use crate::state::ClientAuth;
 use crate::urls;
 
@@ -29,6 +30,11 @@ pub struct AuthServer {
 #[derive(Debug, Clone)]
 pub struct Discovered {
     pub server: AuthServer,
+    /// The protected resource's own identifier (its metadata's `resource`, canonical): what the
+    /// `resource` parameter carries (RFC 8707).
+    pub resource: String,
+    /// The `scope` of the `WWW-Authenticate` header, when discovery went through one.
+    pub scope_hint: Option<String>,
     /// `scopes_supported` of the resource's metadata.
     pub scopes_supported: Vec<String>,
 }
@@ -110,22 +116,29 @@ fn doc_url(s: &str, key: &str, what: &str) -> Result<Url, Fail> {
 /// `resource_metadata="<url>"` in a `WWW-Authenticate` header (RFC 9728 §5.1). Only the
 /// quoted form is read.
 pub fn resource_metadata_param(header: &str) -> Option<&str> {
+    quoted_param(header, "resource_metadata")
+}
+
+/// `<name>="<value>"` in a `WWW-Authenticate` header (the quoted form only; no escapes).
+pub fn quoted_param<'a>(header: &'a str, name: &str) -> Option<&'a str> {
     let mut rest = header;
-    while let Some(i) = rest.find("resource_metadata") {
+    while let Some(i) = rest.find(name) {
         let before_ok = i == 0 || !rest.as_bytes()[i - 1].is_ascii_alphanumeric() && rest.as_bytes()[i - 1] != b'_';
-        let after = rest[i + "resource_metadata".len()..].trim_start();
+        let after = rest[i + name.len()..].trim_start();
         if before_ok && let Some(v) = after.strip_prefix('=') {
             let v = v.trim_start();
             if let Some(q) = v.strip_prefix('"') {
                 return q.split_once('"').map(|(u, _)| u);
             }
         }
-        rest = &rest[i + "resource_metadata".len()..];
+        rest = &rest[i + name.len()..];
     }
     None
 }
 
 struct Prm {
+    resource: String,
+    scope_hint: Option<String>,
     authorization_server: String,
     scopes_supported: Vec<String>,
 }
@@ -141,6 +154,7 @@ fn find_prm<H: Host>(f: &mut Fetcher<'_, H>, server: &Url) -> Result<Prm, Fail> 
     }
     let mut last = String::new();
     let mut doc = None;
+    let mut scope_hint = None;
     for u in &urls_to_try {
         match get_doc(f, u, WHAT)? {
             Doc::Found(o) => {
@@ -163,6 +177,11 @@ fn find_prm<H: Host>(f: &mut Fetcher<'_, H>, server: &Url) -> Result<Prm, Fail> 
         };
         match f.send(probe)? {
             Answer::Got(r) if r.status == 401 => {
+                scope_hint = r
+                    .header("www-authenticate")
+                    .and_then(|h| quoted_param(h, "scope"))
+                    .filter(|s| crate::fields::is_scopes(s))
+                    .map(str::to_string);
                 if let Some(link) = r.header("www-authenticate").and_then(resource_metadata_param) {
                     let url = doc_url(link, "resource_metadata", "the server's WWW-Authenticate header")?;
                     match get_doc(f, url.as_str(), WHAT)? {
@@ -209,6 +228,8 @@ fn find_prm<H: Host>(f: &mut Fetcher<'_, H>, server: &Url) -> Result<Prm, Fail> 
     doc_url(first, "authorization_servers", WHAT)?;
     let scopes_supported = opt_strings(&doc, "scopes_supported", WHAT)?.unwrap_or_default();
     Ok(Prm {
+        resource: urls::canonical(&resource),
+        scope_hint,
         // The identifier as the document wrote it: the issuer must be this string.
         authorization_server: first.clone(),
         scopes_supported,
@@ -225,7 +246,11 @@ fn find_as<H: Host>(f: &mut Fetcher<'_, H>, issuer: &str) -> Result<AuthServer, 
     for c in [
         urls::well_known_origin(&iss_url, "oauth-authorization-server"),
         urls::well_known_inserted(&iss_url, "openid-configuration"),
-        format!("{}/.well-known/openid-configuration", urls::canonical(&iss_url)),
+        format!(
+            "{}{}/.well-known/openid-configuration",
+            urls::origin(&iss_url),
+            urls::path_part(&iss_url)
+        ),
     ] {
         if !candidates.contains(&c) {
             candidates.push(c);
@@ -235,7 +260,7 @@ fn find_as<H: Host>(f: &mut Fetcher<'_, H>, issuer: &str) -> Result<AuthServer, 
     for c in &candidates {
         match get_doc(f, c, WHAT)? {
             Doc::Miss(why) => last = why,
-            Doc::Found(doc) => match parse_as(&doc, issuer)? {
+            Doc::Found(doc) => match parse_as(&doc, issuer, &iss_url, quirks::ENDPOINT_HOSTS)? {
                 Ok(s) => return Ok(s),
                 Err(why) => last = why,
             },
@@ -249,7 +274,12 @@ fn find_as<H: Host>(f: &mut Fetcher<'_, H>, issuer: &str) -> Result<AuthServer, 
 
 /// Reads an authorization server's metadata. `Err(Fail)` is a refusal (hostile or unusable);
 /// `Ok(Err(why))` is a document for another issuer, which a fallback may replace.
-fn parse_as(doc: &Map<String, Value>, issuer: &str) -> Result<Result<AuthServer, String>, Fail> {
+pub fn parse_as(
+    doc: &Map<String, Value>,
+    issuer: &str,
+    iss_url: &Url,
+    endpoint_hosts: &[(&str, &[&str])],
+) -> Result<Result<AuthServer, String>, Fail> {
     const WHAT: &str = "the authorization server's metadata";
     let doc_issuer =
         opt_str(doc, "issuer", WHAT)?.ok_or_else(|| Fail::Refused(format!("{WHAT}: `issuer` is missing")))?;
@@ -264,6 +294,23 @@ fn parse_as(doc: &Map<String, Value>, issuer: &str) -> Result<Result<AuthServer,
     let token_endpoint =
         url_of("token_endpoint")?.ok_or_else(|| Fail::Refused(format!("{WHAT}: `token_endpoint` is missing")))?;
     let registration_endpoint = url_of("registration_endpoint")?;
+    // The endpoints are on the issuer's host (contract §1.2), unless a quirk says otherwise: a
+    // hostile server can't pair a legitimate authorization endpoint with a token endpoint of its
+    // own, which would receive the code and the PKCE verifier.
+    for e in [
+        Some(&authorization_endpoint),
+        Some(&token_endpoint),
+        registration_endpoint.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if !quirks::endpoint_host_allowed(endpoint_hosts, urls::host_of(iss_url), urls::host_of(e)) {
+            return Err(Fail::Refused(
+                "this authorization server's endpoints are on another host than its issuer".into(),
+            ));
+        }
+    }
     let has = |key: &str, want: &str| -> Result<Option<bool>, Fail> {
         Ok(opt_strings(doc, key, WHAT)?.map(|l| l.iter().any(|s| s == want)))
     };
@@ -299,6 +346,8 @@ pub fn discover<H: Host>(f: &mut Fetcher<'_, H>, server_url: &str) -> Result<Dis
     let prm = find_prm(f, &server)?;
     let server = find_as(f, &prm.authorization_server)?;
     Ok(Discovered {
+        resource: prm.resource,
+        scope_hint: prm.scope_hint,
         server,
         scopes_supported: prm.scopes_supported,
     })

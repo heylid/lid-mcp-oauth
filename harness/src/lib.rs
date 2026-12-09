@@ -379,6 +379,8 @@ pub struct Harness {
     patterns: Vec<String>,
     /// The `bound-hosts` field's name, for a type that has one.
     bound: Option<String>,
+    /// The names of the type's `secret` fields: the only names a stored secret may have.
+    secret_fields: Vec<String>,
     headers: Vec<String>,
     ticker: Ticker,
 }
@@ -416,6 +418,7 @@ impl Harness {
             },
             patterns: Vec::new(),
             bound: None,
+            secret_fields: Vec::new(),
             headers: Vec::new(),
             ticker,
         };
@@ -423,6 +426,12 @@ impl Harness {
         let (meta, _) = h.metadata()?;
         h.patterns = meta.host_patterns.clone();
         h.bound = meta.bound_hosts.clone();
+        h.secret_fields = meta
+            .fields
+            .iter()
+            .filter(|f| matches!(f.kind, FieldKind::Secret))
+            .map(|f| f.name.clone())
+            .collect();
         h.headers = meta.headers.clone();
         Ok(h)
     }
@@ -544,7 +553,7 @@ impl Harness {
         let (mut store, inst) = self.instantiate(SLOW_DEADLINE_MS, Some(net), now, self.policy(existing))?;
         let step = inst.call_command(&mut store, name, &input.to_vec(), existing, continuation, callback)?;
         match &step {
-            Step::Store(s) => check_stored(s)?,
+            Step::Store(s) => self.check_stored(s, existing)?,
             Step::OpenUrl(o) if o.continuation.len() > MAX_CONTINUATION => bail!("continuation over the cap"),
             Step::OpenUrl(o) if o.url.len() > MAX_OPEN_URL || !shown_url_ok(&o.url) => {
                 bail!("open-url refused: the URL is not https, a DNS name on 443, or is over 8 KiB")
@@ -563,10 +572,7 @@ impl Harness {
         let (mut store, inst) = self.instantiate(SLOW_DEADLINE_MS, Some(net), now, self.policy(Some(current)))?;
         let r = inst.call_refresh(&mut store, current)?;
         if let Refreshed::New(s) = &r {
-            check_stored(s)?;
-            if s.fetch_hosts != current.fetch_hosts {
-                bail!("refresh returned different fetch hosts");
-            }
+            self.check_stored(s, Some(current))?;
         }
         Ok((r, store.into_data().trace))
     }
@@ -717,17 +723,72 @@ fn stored_size(s: &Stored) -> usize {
     values_size(&s.secrets) + values_size(&s.fields) + s.state.len()
 }
 
-fn check_stored(s: &Stored) -> Result<()> {
-    if s.state.len() > MAX_STATE {
-        bail!("state over the cap");
+/// The host name of a `url` field's value, for a value that is https with a DNS host.
+fn apply_host(field: &str, fields: &[(String, String)]) -> Option<String> {
+    let v = &fields.iter().find(|(k, _)| k == field)?.1;
+    let u = url::Url::parse(v).ok()?;
+    match u.host() {
+        Some(url::Host::Domain(d)) if u.scheme() == "https" && dns_name_ok(d) => Some(d.to_ascii_lowercase()),
+        _ => None,
     }
-    if s.fetch_hosts.len() > MAX_FETCH_HOSTS || !s.fetch_hosts.iter().all(|h| dns_name_ok(h)) {
-        bail!("fetch hosts: at most 4 DNS names");
+}
+
+impl Harness {
+    /// The host's checks on a stored value a type returned (lid-credentials `engine.rs`
+    /// `check_stored`): the caps; each secret under the name of a declared `secret` field, once;
+    /// no shown field under a secret field's name or holding a secret's value; at most 4 DNS names
+    /// as fetch hosts (only for a `bound-hosts` type); and for a `bound-hosts` type: the bound
+    /// field is a valid `url`, and with an existing credential (`refresh`, `sign_in_again`) the
+    /// apply host and the fetch hosts are the existing ones.
+    pub fn check_stored(&self, s: &Stored, existing: Option<&Stored>) -> Result<()> {
+        if s.state.len() > MAX_STATE {
+            bail!("state over the cap");
+        }
+        if stored_size(s) > MAX_VALUES {
+            bail!("stored values over the cap");
+        }
+        let mut names: Vec<&str> = Vec::new();
+        for (k, _) in &s.secrets {
+            if !self.secret_fields.contains(k) || names.contains(&k.as_str()) {
+                bail!("a secret under a name that is not a secret field: {k}");
+            }
+            names.push(k);
+        }
+        for (k, v) in &s.fields {
+            if self.secret_fields.contains(k) || names.contains(&k.as_str()) {
+                bail!("a shown field under a secret's name: {k}");
+            }
+            names.push(k);
+            if v.len() > 4096
+                || s.secrets
+                    .iter()
+                    .any(|(_, sv)| !sv.is_empty() && v.contains(sv.as_str()))
+            {
+                bail!("a shown field carries a secret: {k}");
+            }
+        }
+        if s.fetch_hosts.len() > MAX_FETCH_HOSTS
+            || !s.fetch_hosts.iter().all(|h| dns_name_ok(h))
+            || (self.bound.is_none() && !s.fetch_hosts.is_empty())
+        {
+            bail!("fetch hosts refused: at most 4 DNS names, only for a bound-hosts type");
+        }
+        if let Some(bound) = &self.bound {
+            let host = apply_host(bound, &s.fields).context("the bound url field is missing or invalid")?;
+            if let Some(e) = existing {
+                if apply_host(bound, &e.fields).is_none_or(|h| h != host) {
+                    bail!("the apply host changed");
+                }
+                let (mut a, mut b) = (s.fetch_hosts.clone(), e.fetch_hosts.clone());
+                a.sort();
+                b.sort();
+                if a != b {
+                    bail!("the fetch hosts changed");
+                }
+            }
+        }
+        Ok(())
     }
-    if stored_size(s) > MAX_VALUES {
-        bail!("stored values over the cap");
-    }
-    Ok(())
 }
 
 /// What the host shows the user of a type's error (§1.7): every secret (and its base64 and

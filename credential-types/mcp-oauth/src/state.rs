@@ -29,6 +29,10 @@ pub struct State {
     pub client_auth: ClientAuth,
     pub token_endpoint: String,
     pub issuer: String,
+    /// The `resource` of token requests (RFC 8707): the resource metadata's identifier. Absent in
+    /// a state written before it was stored: the credential's `server_url` then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
 }
 
 impl State {
@@ -59,6 +63,8 @@ pub struct Continuation {
     pub v: u8,
     pub command: String,
     pub server_url: String,
+    /// The `resource` parameter (RFC 8707): the resource metadata's identifier.
+    pub resource: String,
     /// The scopes field as the user gave it (stored with the credential).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<String>,

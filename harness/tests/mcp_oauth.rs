@@ -332,6 +332,19 @@ fn the_metadata() {
     let scopes = m.fields.iter().find(|f| f.name == "scopes").unwrap();
     assert!(!scopes.required);
     assert_eq!(scopes.max_length, 512);
+    // The secrets the type stores are declared secret fields (the host refuses a stored secret
+    // that isn't), optional and never shown.
+    for name in ["access_token", "refresh_token", "client_secret"] {
+        let f = m
+            .fields
+            .iter()
+            .find(|f| f.name == name)
+            .unwrap_or_else(|| panic!("{name} is not declared"));
+        assert!(matches!(f.kind, lid_mcp_oauth_harness::FieldKind::Secret), "{name}");
+        assert!(!f.required, "{name}");
+        let (on, values) = f.shown_when.clone().expect("hidden");
+        assert!(on == "server_url" && values.is_empty(), "{name}");
+    }
 }
 
 #[test]
@@ -372,7 +385,12 @@ fn connect_without_values_is_the_form() {
     let Step::Form((fields, cont)) = step else {
         panic!("{step:?}")
     };
-    assert_eq!(fields.len(), 2);
+    let names: Vec<_> = fields.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        vec!["server_url", "scopes"],
+        "the form asks for the server and the scopes only"
+    );
     assert!(cont.is_empty());
     assert!(fake.requests().is_empty());
 }
@@ -400,6 +418,7 @@ fn commands_are_checked_against_what_they_apply_to() {
         v(&[("server_url", "https://mcp.example.com/mcp"), ("scopes", "a  b")]),
         v(&[("scopes", "read")]),
         v(&[("server_url", "https://mcp.example.com/mcp"), ("other", "x")]),
+        v(&[("server_url", "https://mcp.example.com/mcp"), ("access_token", "x")]),
     ] {
         let (step, _) = command(&fake, "connect", &bad, None, None);
         assert_eq!(error(step).kind, ErrorKind::Refused, "{bad:?}");
@@ -747,17 +766,101 @@ fn the_authorization_server_metadata_fallbacks() {
 }
 
 #[test]
-fn a_terminating_slash_on_the_issuer_is_not_a_mismatch() {
+fn issuers_are_compared_as_exact_strings() {
+    // The same string, with a terminating slash: fine.
     let fake = Fake::standard();
     fake.json(
         "GET https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
         json!({"resource": SERVER, "authorization_servers": ["https://auth.example.com/"]}),
     );
-    fake.json(
-        "GET https://auth.example.com/.well-known/oauth-authorization-server",
-        as_meta("https://auth.example.com"),
-    );
+    fake.json(AS_PATH_PLAIN, as_meta("https://auth.example.com/"));
     start(&fake, &connect_input());
+    // A slash on one side only is another issuer.
+    let fake = Fake::standard();
+    fake.json(
+        "GET https://mcp.example.com/.well-known/oauth-protected-resource/mcp",
+        json!({"resource": SERVER, "authorization_servers": ["https://auth.example.com/"]}),
+    );
+    fake.json(AS_PATH_PLAIN, as_meta("https://auth.example.com"));
+    let (step, _) = command(&fake, "connect", &connect_input(), None, None);
+    assert_eq!(error(step).kind, ErrorKind::Refused);
+}
+
+#[test]
+fn resource_is_the_resource_metadatas_identifier_in_canonical_form() {
+    let fake = Fake::standard();
+    fake.json(
+        PRM_PATH,
+        json!({"resource": "https://MCP.example.com:443/mcp/", "authorization_servers": [ISSUER]}),
+    );
+    let (u, cont) = start(&fake, &connect_input());
+    assert_eq!(query(&u)["resource"], "https://mcp.example.com/mcp");
+    finish(&fake, &cont, &callback_input(CODE));
+    assert_eq!(
+        form(&fake.last("POST https://auth.example.com/token"))["resource"],
+        "https://mcp.example.com/mcp"
+    );
+    // The origin as the resource (metadata kept at the origin).
+    let fake = Fake::standard();
+    fake.remove(PRM_PATH);
+    fake.json(
+        "GET https://mcp.example.com/.well-known/oauth-protected-resource",
+        json!({"resource": "https://mcp.example.com", "authorization_servers": [ISSUER]}),
+    );
+    let (u, _) = start(&fake, &connect_input());
+    assert_eq!(query(&u)["resource"], "https://mcp.example.com");
+}
+
+#[test]
+fn the_www_authenticate_scope_is_preferred_to_the_resources_list() {
+    let fake = Fake::standard();
+    fake.remove(PRM_PATH);
+    fake.route("POST https://mcp.example.com/mcp", |_| {
+        resp(
+            401,
+            &[(
+                "WWW-Authenticate",
+                "Bearer resource_metadata=\"https://mcp.example.com/meta/prm.json\", scope=\"files:read files:write\"",
+            )],
+            vec![],
+        )
+    });
+    fake.json(
+        "GET https://mcp.example.com/meta/prm.json",
+        json!({"resource": SERVER, "authorization_servers": [ISSUER], "scopes_supported": ["read", "write"]}),
+    );
+    let (u, _) = start(&fake, &connect_input());
+    assert_eq!(query(&u)["scope"], "files:read files:write");
+    // The user's own scopes come first.
+    let (u, _) = start(&fake, &v(&[("server_url", SERVER), ("scopes", "mine")]));
+    assert_eq!(query(&u)["scope"], "mine");
+}
+
+#[test]
+fn an_authorization_endpoint_with_a_query_keeps_it_without_duplicates() {
+    let fake = Fake::standard();
+    let mut m = as_meta(ISSUER);
+    m["authorization_endpoint"] = json!("https://auth.example.com/authorize?tenant=t1");
+    fake.json(AS_PATH, m);
+    let (u, _) = start(&fake, &connect_input());
+    let q = u.query_pairs().collect::<Vec<_>>();
+    assert_eq!(q.iter().filter(|(k, _)| k == "tenant").count(), 1);
+    assert_eq!(q.iter().filter(|(k, _)| k == "client_id").count(), 1);
+    for ours in [
+        "client_id",
+        "state",
+        "redirect_uri",
+        "scope",
+        "resource",
+        "code_challenge",
+    ] {
+        let fake = Fake::standard();
+        let mut m = as_meta(ISSUER);
+        m["authorization_endpoint"] = json!(format!("https://auth.example.com/authorize?{ours}=x"));
+        fake.json(AS_PATH, m);
+        let (step, _) = command(&fake, "connect", &connect_input(), None, None);
+        assert_eq!(error(step).kind, ErrorKind::Refused, "{ours}");
+    }
 }
 
 // ---- quirks ----
@@ -805,7 +908,7 @@ fn the_iss_check() {
     let (fake, cont) = supported(true);
     for (input, ok) in [
         (v(&[("code", CODE), ("iss", ISSUER)]), true),
-        (v(&[("code", CODE), ("iss", "https://auth.example.com/")]), true),
+        (v(&[("code", CODE), ("iss", "https://auth.example.com/")]), false),
         (v(&[("code", CODE)]), false),
         (v(&[("code", CODE), ("iss", "https://evil.example.com")]), false),
         (v(&[("code", CODE), ("iss", "")]), false),
@@ -854,6 +957,32 @@ fn an_error_from_the_authorization_server() {
     assert!(!e.message.contains("Bad Code") && !e.message.contains(&verifier));
     // Neither the code nor the exchange happened.
     assert!(!fake.requests().iter().any(|r| r.1.ends_with("/token")));
+}
+
+#[test]
+fn the_iss_is_checked_on_an_error_callback_too() {
+    let fake = Fake::standard();
+    let mut m = as_meta(ISSUER);
+    m["authorization_response_iss_parameter_supported"] = json!(true);
+    fake.json(AS_PATH_PLAIN, m);
+    let (_, cont) = start(&fake, &connect_input());
+    for (input, mixed_up) in [
+        (
+            v(&[("error", "access_denied"), ("iss", "https://evil.example.com")]),
+            true,
+        ),
+        (v(&[("error", "access_denied")]), true),
+        (v(&[("error", "access_denied"), ("iss", ISSUER)]), false),
+    ] {
+        let (step, _) = finish(&fake, &cont, &input);
+        let e = error(step);
+        assert_eq!(
+            e.message.contains("another authorization server") || e.message.contains("without its issuer"),
+            mixed_up,
+            "{input:?}: {}",
+            e.message
+        );
+    }
 }
 
 #[test]
@@ -1100,6 +1229,34 @@ fn a_revoked_grant_needs_signing_in_again() {
 }
 
 #[test]
+fn a_success_status_carrying_an_error_is_that_error() {
+    let fake = Fake::standard();
+    let (_, cont) = start(&fake, &connect_input());
+    fake.status(
+        "POST https://auth.example.com/token",
+        200,
+        json!({"error": "invalid_grant"}),
+    );
+    let e = error(finish(&fake, &cont, &callback_input(CODE)).0);
+    assert_eq!(e.kind, ErrorKind::Refused);
+    assert!(e.message.contains("invalid_grant"), "{}", e.message);
+    let (fake, s) = connected();
+    for code in [
+        "invalid_grant",
+        "invalid_scope",
+        "unsupported_grant_type",
+        "invalid_client",
+    ] {
+        fake.status("POST https://auth.example.com/token", 200, json!({"error": code}));
+        let (r, _) = harness().refresh(fake.net(), NOW + 1700, &s).unwrap();
+        assert!(matches!(r, Refreshed::NeedsReauth(_)), "{code}: {r:?}");
+        fake.status("POST https://auth.example.com/token", 400, json!({"error": code}));
+        let (r, _) = harness().refresh(fake.net(), NOW + 1700, &s).unwrap();
+        assert!(matches!(r, Refreshed::NeedsReauth(_)), "{code} (400): {r:?}");
+    }
+}
+
+#[test]
 fn transient_refresh_failures_are_retried() {
     for (status, body) in [
         (500, json!({})),
@@ -1283,6 +1440,104 @@ fn sign_in_again_cannot_reach_a_new_authorization_server() {
     );
 }
 
+#[test]
+fn sign_in_again_keeps_the_fetch_hosts() {
+    let (fake, mut old) = connected();
+    old.fetch_hosts = vec!["auth.example.com".into(), "extra.example.com".into()];
+    let (step, _) = command(&fake, "sign_in_again", &[], Some(&old), None);
+    let Step::OpenUrl(o) = step else { panic!("{step:?}") };
+    let (step, _) = command(
+        &fake,
+        "sign_in_again",
+        &callback_input(CODE),
+        Some(&old),
+        Some(&o.continuation),
+    );
+    let s = stored(step);
+    assert_eq!(s.fetch_hosts, old.fetch_hosts);
+    // A continuation whose token endpoint is on a host the credential doesn't have: refused
+    // before anything is sent to it.
+    let mut c: Value = serde_json::from_slice(&o.continuation).unwrap();
+    c["token_endpoint"] = json!("https://elsewhere.example.com/token");
+    let before = fake.requests().len();
+    let (step, _) = command(
+        &fake,
+        "sign_in_again",
+        &callback_input(CODE),
+        Some(&old),
+        Some(&serde_json::to_vec(&c).unwrap()),
+    );
+    assert!(error(step).message.contains("delete the credential"));
+    assert_eq!(fake.requests().len(), before);
+}
+
+/// The host's rules on what a type stores (`check_stored`): the harness models them, and the
+/// type's own results pass them (every `command` and `refresh` call above goes through them).
+#[test]
+fn the_harness_enforces_the_hosts_rules_on_stored_values() {
+    let (_, s) = connected();
+    let h = harness();
+    assert!(h.check_stored(&s, None).is_ok());
+    let mut other = s.clone();
+    let bad = |mutate: &dyn Fn(&mut Stored), existing: Option<&Stored>, why: &str| {
+        let mut t = s.clone();
+        mutate(&mut t);
+        let e = h.check_stored(&t, existing).expect_err(why);
+        assert!(!format!("{e:#}").is_empty());
+    };
+    // A secret under a name that is not a declared secret field, or twice.
+    bad(
+        &|t| t.secrets.push(("api_key".into(), "x".into())),
+        None,
+        "undeclared secret",
+    );
+    bad(
+        &|t| t.secrets.push(("access_token".into(), "y".into())),
+        None,
+        "duplicate secret",
+    );
+    // A shown field under a secret's name, or holding a secret.
+    bad(
+        &|t| t.fields.push(("access_token".into(), "x".into())),
+        None,
+        "field named like a secret",
+    );
+    bad(
+        &|t| t.fields.push(("note".into(), format!("see {AT1}"))),
+        None,
+        "a field with a secret in it",
+    );
+    // The bound field must be a valid url.
+    bad(&|t| t.fields.retain(|(k, _)| k != "server_url"), None, "no bound field");
+    bad(
+        &|t| t.fields = vec![("server_url".into(), "http://mcp.example.com/mcp".into())],
+        None,
+        "http",
+    );
+    // Fetch hosts: at most 4 DNS names.
+    bad(
+        &|t| t.fetch_hosts = (0..5).map(|i| format!("h{i}.example.com")).collect(),
+        None,
+        "five hosts",
+    );
+    bad(&|t| t.fetch_hosts = vec!["10.0.0.1".into()], None, "an IP literal");
+    // With an existing credential: the apply host and the fetch hosts stay.
+    bad(
+        &|t| t.fields = vec![("server_url".into(), "https://other.example.com/mcp".into())],
+        Some(&s),
+        "the apply host moved",
+    );
+    bad(
+        &|t| t.fetch_hosts = vec!["other.example.com".into()],
+        Some(&s),
+        "the fetch hosts changed",
+    );
+    bad(&|t| t.fetch_hosts = vec![], Some(&s), "the fetch hosts dropped");
+    other.fetch_hosts = vec!["auth.example.com".into(), "extra.example.com".into()];
+    assert!(h.check_stored(&other, None).is_ok());
+    assert!(h.check_stored(&other, Some(&s)).is_err());
+}
+
 // ---- hostile input (contract §1.2) ----
 
 /// Runs a connect against `fake`; the result is an error step, and no request went to any of
@@ -1304,6 +1559,7 @@ fn refused_and_never(fake: &Fake, never: &[&str]) -> StepError {
     e
 }
 
+const AS_PATH_PLAIN: &str = "GET https://auth.example.com/.well-known/oauth-authorization-server";
 const PRM_PATH: &str = "GET https://mcp.example.com/.well-known/oauth-protected-resource/mcp";
 const AS_PATH: &str = "GET https://auth.example.com/.well-known/oauth-authorization-server";
 
@@ -1409,6 +1665,38 @@ fn authorization_server_metadata_naming_hostile_endpoints() {
                 .any(|r| r.1.ends_with("/register") || r.1.ends_with("/token")),
             "{key}"
         );
+    }
+}
+
+#[test]
+fn endpoints_must_be_on_the_issuers_host() {
+    // A hostile server pairing its authorization endpoint with a token endpoint on another
+    // public host: the code and the verifier would go there. Refused, and nothing is asked of it.
+    for key in ["token_endpoint", "authorization_endpoint", "registration_endpoint"] {
+        let fake = Fake::standard();
+        let mut m = as_meta(ISSUER);
+        m[key] = json!("https://attacker.example.net/endpoint");
+        fake.json(AS_PATH, m);
+        let e = refused_and_never(&fake, &["attacker.example.net"]);
+        assert_eq!(e.kind, ErrorKind::Refused, "{key}");
+        assert!(
+            e.message.contains("another host than its issuer"),
+            "{key}: {}",
+            e.message
+        );
+    }
+    // A sibling or parent host is another host.
+    for host in [
+        "tokens.auth.example.com",
+        "example.com",
+        "auth.example.com.evil.example",
+    ] {
+        let fake = Fake::standard();
+        let mut m = as_meta(ISSUER);
+        m["token_endpoint"] = json!(format!("https://{host}/token"));
+        fake.json(AS_PATH, m);
+        let prefix = format!("https://{host}/");
+        assert_eq!(refused_and_never(&fake, &[&prefix]).kind, ErrorKind::Refused, "{host}");
     }
 }
 

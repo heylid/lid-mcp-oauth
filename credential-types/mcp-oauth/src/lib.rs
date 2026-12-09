@@ -106,7 +106,7 @@ pub fn command<H: Host>(
     }
     let cfg = if name == "connect" {
         if input.is_empty() {
-            return Step::Form((fields::metadata_fields(), Vec::new()));
+            return Step::Form((fields::form_fields(), Vec::new()));
         }
         match Config::from_values(input) {
             Ok(c) => c,
@@ -154,7 +154,12 @@ fn start_inner<H: Host>(h: &mut H, name: &str, cfg: &Config, cb: &Callback, red:
         util::base64url(&bytes)
     };
     let challenge = util::base64url(&util::sha256(verifier.as_bytes()));
-    let scope = cfg.scopes.clone().or_else(|| default_scopes(&found.scopes_supported));
+    // The user's scopes, else the `WWW-Authenticate` header's, else the resource's.
+    let scope = cfg
+        .scopes
+        .clone()
+        .or_else(|| found.scope_hint.clone())
+        .or_else(|| default_scopes(&found.scopes_supported));
     let s = &found.server;
     let mut params: Vec<(&str, &str)> = vec![
         ("response_type", "code"),
@@ -167,7 +172,7 @@ fn start_inner<H: Host>(h: &mut H, name: &str, cfg: &Config, cb: &Callback, red:
     if let Some(sc) = &scope {
         params.push(("scope", sc));
     }
-    params.push(("resource", &cfg.server_url));
+    params.push(("resource", &found.resource));
     let hosts = [
         urls::host_of(&s.authorization_endpoint),
         urls::host_of(&s.token_endpoint),
@@ -181,7 +186,17 @@ fn start_inner<H: Host>(h: &mut H, name: &str, cfg: &Config, cb: &Callback, red:
     for (k, v) in &extra {
         params.push((k, v));
     }
+    // An endpoint with a query of its own keeps it, but may not carry a parameter of ours (a
+    // duplicate is ambiguous: the server could read either).
     let base = s.authorization_endpoint.as_str();
+    if s.authorization_endpoint
+        .query_pairs()
+        .any(|(k, _)| params.iter().any(|(ours, _)| *ours == k))
+    {
+        return Err(Fail::Refused(
+            "this authorization server's authorization endpoint already carries sign-in parameters".into(),
+        ));
+    }
     let url = format!(
         "{base}{}{}",
         if base.contains('?') { '&' } else { '?' },
@@ -194,6 +209,7 @@ fn start_inner<H: Host>(h: &mut H, name: &str, cfg: &Config, cb: &Callback, red:
         v: 1,
         command: name.to_string(),
         server_url: cfg.server_url.clone(),
+        resource: found.resource.clone(),
         scopes: cfg.scopes.clone(),
         redirect_uri: cb.redirect_uri.clone(),
         client_id: client.id.clone(),
@@ -284,6 +300,19 @@ fn finish_inner<H: Host>(
     if let Some(code) = get(input, "code") {
         red.add(code);
     }
+    // Mix-up (RFC 9207 §2.4, contract §1.4), also on an error response: `iss` is the discovered issuer, and required when the server
+    // says it sends it.
+    match get(input, "iss") {
+        Some(iss) if !urls::same_issuer(iss, &c.issuer) => {
+            return Err(Fail::Refused(
+                "the sign-in came back from another authorization server".into(),
+            ));
+        }
+        None if c.iss_supported => {
+            return Err(Fail::Refused("the sign-in came back without its issuer".into()));
+        }
+        _ => {}
+    }
     if let Some(err) = get(input, "error") {
         let code = if (1..=40).contains(&err.len()) && err.bytes().all(|b| b.is_ascii_lowercase() || b == b'_') {
             err
@@ -303,20 +332,20 @@ fn finish_inner<H: Host>(
             "the sign-in isn't finished: complete it in the browser".into(),
         ));
     };
-    // Mix-up (RFC 9207, contract §1.4): `iss` is the discovered issuer, and required when the server
-    // says it sends it.
-    match get(input, "iss") {
-        Some(iss) if !urls::same_issuer(iss, &c.issuer) => {
+    let endpoint = urls::https_url(&c.token_endpoint).map_err(|_| Fail::Refused("the sign-in is unreadable".into()))?;
+    // Fetch hosts are never replaced (contract §2): a sign-in again keeps the credential's, and
+    // the token endpoint must be on one. A server that moved its authorization server needs a new
+    // credential.
+    let token_host = urls::host_of(&endpoint).to_string();
+    let fetch_hosts = match existing {
+        Some(ex) if ex.fetch_hosts.contains(&token_host) => ex.fetch_hosts.clone(),
+        Some(_) => {
             return Err(Fail::Refused(
-                "the sign-in came back from another authorization server".into(),
+                "this server's token endpoint is on another host than the credential's: delete the credential and connect again".into(),
             ));
         }
-        None if c.iss_supported => {
-            return Err(Fail::Refused("the sign-in came back without its issuer".into()));
-        }
-        _ => {}
-    }
-    let endpoint = urls::https_url(&c.token_endpoint).map_err(|_| Fail::Refused("the sign-in is unreadable".into()))?;
+        None => vec![token_host],
+    };
     let now = h.now();
     let tokens = {
         let mut f = Fetcher::new(h, red);
@@ -334,7 +363,7 @@ fn finish_inner<H: Host>(
                 ("code", code),
                 ("redirect_uri", &c.redirect_uri),
                 ("code_verifier", &c.verifier),
-                ("resource", &c.server_url),
+                ("resource", &c.resource),
             ],
             now,
         )
@@ -362,6 +391,7 @@ fn finish_inner<H: Host>(
         client_auth: c.client_auth,
         token_endpoint: endpoint.as_str().to_string(),
         issuer: c.issuer.clone(),
+        resource: Some(c.resource.clone()),
     }
     .encode()
     .map_err(|e| Fail::Refused(e.into()))?;
@@ -378,7 +408,7 @@ fn finish_inner<H: Host>(
         fields,
         state,
         expires_at: tokens.expires_at,
-        fetch_hosts: vec![urls::host_of(&endpoint).to_string()],
+        fetch_hosts,
     }))
 }
 
@@ -420,7 +450,7 @@ pub fn refresh<H: Host>(h: &mut H, current: &Stored) -> Refreshed {
             vec![
                 ("grant_type", "refresh_token"),
                 ("refresh_token", refresh_token),
-                ("resource", server_url),
+                ("resource", st.resource.as_deref().unwrap_or(server_url)),
             ],
             now,
         )

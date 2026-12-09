@@ -110,9 +110,10 @@ pub fn canonical(u: &Url) -> String {
     )
 }
 
-/// Two issuer identifiers are equal when they are the same string, up to a terminating slash.
+/// Two issuer identifiers are equal when they are the same string (RFC 8414 §3.3, RFC 9207: a
+/// simple string comparison; no terminating-slash leniency).
 pub fn same_issuer(a: &str, b: &str) -> bool {
-    a.trim_end_matches('/') == b.trim_end_matches('/')
+    a == b
 }
 
 #[cfg(test)]
@@ -188,7 +189,8 @@ mod tests {
             well_known_inserted(&root, "oauth-authorization-server"),
             "https://mcp.example.com/.well-known/oauth-authorization-server"
         );
-        assert!(same_issuer("https://a.example/", "https://a.example"));
+        assert!(same_issuer("https://a.example/", "https://a.example/"));
+        assert!(!same_issuer("https://a.example/", "https://a.example"));
         assert!(!same_issuer("https://a.example/x", "https://a.example"));
     }
 }

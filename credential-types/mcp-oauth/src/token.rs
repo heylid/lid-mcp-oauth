@@ -26,8 +26,8 @@ pub struct Tokens {
 /// Why a token request failed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum TokenError {
-    /// The server refused the grant (`invalid_grant`, and `invalid_client`, which only a new
-    /// sign-in fixes): the credential needs signing in again.
+    /// The server refused the grant (`invalid_grant`, `invalid_client`, `unauthorized_client`,
+    /// `invalid_scope`, `unsupported_grant_type`: only a new sign-in fixes them): the credential needs signing in again.
     Grant(String),
     /// The server refused in another way (a known error code).
     Refused(String),
@@ -98,8 +98,14 @@ pub fn request<'a, H: Host>(
         return Err(TokenError::Transient("the token endpoint's answer is too large".into()));
     }
     let json = serde_json::from_slice::<Value>(&r.body).ok();
-    if r.status != 200 {
-        if transient(r.status) {
+    // An answer that carries an `error` is that error, whatever its status (some servers answer
+    // 200).
+    let error_code = json.as_ref().and_then(|j| j.get("error")).map(|e| {
+        e.as_str()
+            .filter(|c| (1..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+    });
+    if r.status != 200 || error_code.is_some() {
+        if r.status != 200 && transient(r.status) {
             return Err(TokenError::Transient(format!(
                 "the token endpoint answered with status {}",
                 r.status
@@ -107,15 +113,12 @@ pub fn request<'a, H: Host>(
         }
         // Only a known error code is shown: the description is the server's text, which may echo
         // what Lid sent.
-        let code = json
-            .as_ref()
-            .and_then(|j| j.get("error"))
-            .and_then(Value::as_str)
-            .filter(|c| (1..=40).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
-            .unwrap_or("unknown");
+        let code = error_code.flatten().unwrap_or("unknown");
         let msg = format!("the token endpoint refused the request ({code})");
         return Err(match code {
-            "invalid_grant" | "invalid_client" | "unauthorized_client" => TokenError::Grant(msg),
+            "invalid_grant" | "invalid_client" | "unauthorized_client" | "invalid_scope" | "unsupported_grant_type" => {
+                TokenError::Grant(msg)
+            }
             _ => TokenError::Refused(msg),
         });
     }
