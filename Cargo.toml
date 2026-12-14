@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["credential-types/mcp-oauth", "harness", "tools/componentize"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+
+# The component's build (scripts/build.sh): small, no debug info, no paths, one codegen unit,
+# so two builds give the same bytes.
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+incremental = false

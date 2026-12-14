@@ -1,0 +1,20 @@
+[package]
+name = "lid-mcp-oauth-type"
+version = "0.1.0"
+description = "The `mcp-oauth` credential type: a wasm component for Lid (lid:credential-type@0.2.0)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "mcp_oauth"
+crate-type = ["cdylib", "rlib"]
+doctest = false
+
+[dependencies]
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.145"
+sha2 = { version = "0.10.9", default-features = false }
+url = "2.5.7"
+wit-bindgen = { version = "0.64.0", default-features = false, features = ["macros", "realloc"] }
