@@ -40,6 +40,13 @@ On the shared laptop, run cargo through `lid-cargo` (`CARGO_CMD=lid-cargo script
 
 ## Rules
 
+- **Never print a secret yourself**, not even to check its format: a key, a token, a `.env`
+  or credentials file. Load it into an environment variable and check it by its length or by
+  a request's status. (Guardrail 7 in
+  [CONTRIBUTING](https://github.com/heylid/lid-system-docs/blob/main/CONTRIBUTING.md#guardrails).)
+- **Clean up after your tests**: stop every process and remove every container your run
+  started, and check (`ps`, `docker ps`) before you report done. A container that was already
+  running belongs to other work: never reuse or stop it. (Guardrail 8.)
 - **Security is the bar** (the epic's §1). The type talks to servers the user names, so every
   document is hostile: every URL passes `urls::https_url`, every answer is capped and strictly
   parsed, nothing a server says is echoed (an error shows a known error code at most), no
